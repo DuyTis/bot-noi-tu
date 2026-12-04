@@ -214,6 +214,16 @@ async fn build_dictionary(client: &reqwest::Client) -> Result<Vec<String>, Strin
         Err(e) => eprintln!("⚠️  Không tải được phobo-contribute-words: {e}"),
     }
 
+    println!("📂 Đang đọc minhqnd_words.txt...");
+    match std::fs::read_to_string("minhqnd_words.txt") {
+        Ok(content) => {
+            let w: std::collections::HashSet<String> = content.lines().filter_map(clean_word).collect();
+            println!("   ✅ minhqnd (local text): {} từ.", w.len());
+            merged.extend(w);
+        }
+        Err(e) => eprintln!("⚠️  Không đọc được file minhqnd_words.txt: {e}"),
+    }
+
     if merged.is_empty() {
         return Err("Không tải được bất kỳ nguồn từ điển nào!".to_string());
     }
