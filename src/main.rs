@@ -1,17 +1,12 @@
 //! ============================================================
 //!  BOT NỐI TỪ TIẾNG VIỆT — DISCORD (bản Rust)
 //! ============================================================
-//! Nguồn ngữ liệu (chỉ 2 nguồn):
-//!   1. https://github.com/undertheseanlp/dictionary
-//!      (dictionary/words.txt — mỗi dòng 1 JSON: {"text": "...", "source": [...]})
-//!   2. https://github.com/lvdat/phobo-contribute-words
-//!      (accepted-words.txt — mỗi dòng 1 từ)
+//! Nguồn ngữ liệu: file `words.txt` nằm cạnh file chạy của bot
+//! (mỗi dòng 1 từ ghép 2 âm tiết, ví dụ "bàn ghế"). Bot không cần mạng để nạp từ điển.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use rand::seq::SliceRandom;
 use rand::thread_rng;
@@ -27,15 +22,8 @@ use unicode_normalization::UnicodeNormalization;
 // ============================================================
 // CẤU HÌNH
 // ============================================================
-const UNDERTHESEA_URL: &str =
-    "https://raw.githubusercontent.com/undertheseanlp/dictionary/master/dictionary/words.txt";
-const PHOBO_URL: &str =
-    "https://raw.githubusercontent.com/lvdat/phobo-contribute-words/main/accepted-words.txt";
-
-const CACHE_FILE: &str = "words_cache.json";
-const CACHE_MAX_AGE_DAYS: u64 = 7;
-/// Tăng số này (so với bản Python = 46) để bỏ cache cũ chứa từ của các nguồn đã gỡ.
-const DICT_VERSION: u32 = 47;
+/// File từ điển: mỗi dòng 1 từ ghép 2 âm tiết (UTF-8, LF hoặc CRLF đều được).
+const WORDS_FILE: &str = "words.txt";
 
 const ECONOMY_FILE: &str = "economy.json";
 const LEADERBOARD_FILE: &str = "leaderboard.json";
@@ -149,133 +137,23 @@ impl Dict {
     }
 }
 
-// ----- Tải nguồn -----
-async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String, String> {
-    let mut last_err = String::new();
-    for attempt in 1..=3 {
-        match client.get(url).send().await {
-            Ok(resp) => match resp.error_for_status() {
-                Ok(resp) => match resp.text().await {
-                    Ok(t) => return Ok(t),
-                    Err(e) => last_err = e.to_string(),
-                },
-                Err(e) => last_err = e.to_string(),
-            },
-            Err(e) => last_err = e.to_string(),
-        }
-        eprintln!("   ⚠️  Lần thử {attempt} thất bại ({last_err}), thử lại sau 2 giây...");
-        tokio::time::sleep(Duration::from_secs(2)).await;
+// ----- Nạp từ điển từ file -----
+fn load_words_file() -> Result<Vec<String>, String> {
+    let raw = fs::read_to_string(WORDS_FILE)
+        .map_err(|e| format!("Không đọc được file {WORDS_FILE}: {e}"))?;
+    let raw = raw.trim_start_matches('\u{feff}'); // bỏ BOM nếu có
+    let set: HashSet<String> = raw.lines().filter_map(clean_word).collect();
+    if set.is_empty() {
+        return Err(format!("File {WORDS_FILE} không có từ hợp lệ nào!"));
     }
-    Err(last_err)
+    let mut words: Vec<String> = set.into_iter().collect();
+    words.sort();
+    Ok(words)
 }
 
-#[derive(Deserialize)]
-struct UnderTheSeaEntry {
-    text: String,
-}
-
-fn parse_undertheseanlp(raw: &str) -> HashSet<String> {
-    raw.lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.is_empty() {
-                return None;
-            }
-            let entry: UnderTheSeaEntry = serde_json::from_str(line).ok()?;
-            clean_word(&entry.text)
-        })
-        .collect()
-}
-
-fn parse_phobo(raw: &str) -> HashSet<String> {
-    raw.lines().filter_map(clean_word).collect()
-}
-
-async fn build_dictionary(client: &reqwest::Client) -> Result<Vec<String>, String> {
-    let mut merged: HashSet<String> = HashSet::new();
-
-    println!("⬇️  Đang tải undertheseanlp/dictionary...");
-    match fetch_text(client, UNDERTHESEA_URL).await {
-        Ok(raw) => {
-            let w = parse_undertheseanlp(&raw);
-            println!("   ✅ undertheseanlp: {} từ.", w.len());
-            merged.extend(w);
-        }
-        Err(e) => eprintln!("⚠️  Không tải được undertheseanlp: {e}"),
-    }
-
-    println!("⬇️  Đang tải lvdat/phobo-contribute-words...");
-    match fetch_text(client, PHOBO_URL).await {
-        Ok(raw) => {
-            let w = parse_phobo(&raw);
-            println!("   ✅ phobo-contribute-words: {} từ.", w.len());
-            merged.extend(w);
-        }
-        Err(e) => eprintln!("⚠️  Không tải được phobo-contribute-words: {e}"),
-    }
-
-    println!("📂 Đang đọc minhqnd_words.txt...");
-    match std::fs::read_to_string("minhqnd_words.txt") {
-        Ok(content) => {
-            let w: std::collections::HashSet<String> = content.lines().filter_map(clean_word).collect();
-            println!("   ✅ minhqnd (local text): {} từ.", w.len());
-            merged.extend(w);
-        }
-        Err(e) => eprintln!("⚠️  Không đọc được file minhqnd_words.txt: {e}"),
-    }
-
-    if merged.is_empty() {
-        return Err("Không tải được bất kỳ nguồn từ điển nào!".to_string());
-    }
-    let mut result: Vec<String> = merged.into_iter().collect();
-    result.sort();
-    println!("🎉 Tổng số từ sau khi gộp + loại trùng: {} từ.", result.len());
-    Ok(result)
-}
-
-// ----- Cache -----
-#[derive(Serialize, Deserialize)]
-struct CacheFile {
-    version: u32,
-    words: Vec<String>,
-}
-
-fn is_cache_fresh() -> bool {
-    fs::metadata(CACHE_FILE)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .map_or(false, |age| age < Duration::from_secs(CACHE_MAX_AGE_DAYS * 86_400))
-}
-
-fn read_cache() -> Option<Vec<String>> {
-    let s = fs::read_to_string(CACHE_FILE).ok()?;
-    let c: CacheFile = serde_json::from_str(&s).ok()?;
-    if c.version != DICT_VERSION {
-        return None;
-    }
-    Some(c.words)
-}
-
-fn write_cache(words: &[String]) {
-    let c = CacheFile { version: DICT_VERSION, words: words.to_vec() };
-    match serde_json::to_string(&c) {
-        Ok(s) => {
-            if let Err(e) = fs::write(CACHE_FILE, s) {
-                eprintln!("⚠️  Không ghi được cache: {e}");
-            }
-        }
-        Err(e) => eprintln!("⚠️  Không serialize được cache: {e}"),
-    }
-}
-
-/// Tải đầy đủ -> ghi cache -> thay từ điển đang dùng. Trả về số từ.
-async fn refresh_dictionary(
-    dict: &Arc<RwLock<Dict>>,
-    client: &reqwest::Client,
-) -> Result<usize, String> {
-    let words = build_dictionary(client).await?;
-    write_cache(&words);
+/// Đọc lại file -> thay từ điển đang dùng. Trả về số từ.
+async fn reload_dictionary(dict: &Arc<RwLock<Dict>>) -> Result<usize, String> {
+    let words = load_words_file()?;
     let n = words.len();
     let new_dict = Dict::new(words); // dựng index trước, giữ khóa ghi thật ngắn
     *dict.write().await = new_dict;
@@ -475,8 +353,6 @@ fn pick_hints(dict: &Dict, required: &str, used: &HashSet<String>) -> Vec<String
 struct Handler {
     dict: Arc<RwLock<Dict>>,
     games: AsyncMutex<HashMap<ChannelId, Game>>,
-    http: reqwest::Client,
-    refreshing: Arc<AtomicBool>,
 }
 
 async fn say(ctx: &Context, ch: ChannelId, text: impl Into<String>) {
@@ -742,11 +618,7 @@ impl Handler {
         let e = CreateEmbed::new()
             .title("📚 Thống kê từ điển")
             .description(format!("Bot hiện có **{}** từ ghép 2 âm tiết.", fmt_num(n as i64)))
-            .field(
-                "📖 Nguồn từ",
-                "• undertheseanlp/dictionary\n• lvdat/phobo-contribute-words",
-                false,
-            )
+            .field("📖 Nguồn từ", "• File từ điển nội bộ (words.txt)", false)
             .colour(Colour::new(COLOR_PURPLE));
         send_embed(ctx, ch, e).await;
     }
@@ -854,31 +726,11 @@ impl Handler {
             say(ctx, ch, "🚫 Chỉ **Administrator** mới dùng được lệnh này.").await;
             return;
         }
-        if self.refreshing.swap(true, Ordering::SeqCst) {
-            say(ctx, ch, "⏳ Từ điển đang được tải lại rồi, đợi chút nhé!").await;
-            return;
-        }
-        let mut status = match ch
-            .say(
-                &ctx.http,
-                "⏳ Đang tải lại từ điển ở **chế độ nền** — bot vẫn hoạt động bình thường, \
-                 mình sẽ báo khi xong.",
-            )
-            .await
-        {
-            Ok(m) => m,
-            Err(_) => {
-                self.refreshing.store(false, Ordering::SeqCst);
-                return;
-            }
-        };
-        let result = refresh_dictionary(&self.dict, &self.http).await;
-        self.refreshing.store(false, Ordering::SeqCst);
-        let text = match result {
-            Ok(n) => format!("✅ Đã tải lại! Hiện có **{}** từ.", fmt_num(n as i64)),
+        let text = match reload_dictionary(&self.dict).await {
+            Ok(n) => format!("✅ Đã nạp lại từ điển từ file! Hiện có **{}** từ.", fmt_num(n as i64)),
             Err(e) => format!("❌ Lỗi: {e}"),
         };
-        let _ = status.edit(&ctx.http, EditMessage::new().content(text)).await;
+        say(ctx, ch, text).await;
     }
 
     async fn cmd_help(&self, ctx: &Context, ch: ChannelId) {
@@ -899,7 +751,7 @@ impl Handler {
             .field("💰 Giao dịch", "`!give @người_chơi số_xu` — Chuyển xu", false)
             .field(
                 "🔧 Lệnh khác",
-                "`!tracuu <từ>` — Tra cứu từ\n`!refresh` — (Admin) Tải lại từ điển",
+                "`!tracuu <từ>` — Tra cứu từ\n`!refresh` — (Admin) Nạp lại từ điển từ file",
                 false,
             )
             .field(
@@ -952,65 +804,51 @@ impl EventHandler for Handler {
 #[tokio::main]
 async fn main() {
     let _ = dotenvy::dotenv();
+    // Token lấy từ biến môi trường (Wispbyte: tab Startup/Variables) hoặc file .env.
     let token = std::env::var("DISCORD_TOKEN")
-        .expect("❌ Thiếu DISCORD_TOKEN! Tạo file .env với DISCORD_TOKEN=your_token_here");
-
-    let http = reqwest::Client::builder()
-        .user_agent("noitu-bot-rs/1.0")
-        .timeout(Duration::from_secs(60))
-        .build()
-        .expect("không tạo được HTTP client");
+        .map(|t| t.trim().trim_matches('"').trim_matches('\'').to_string())
+        .unwrap_or_default();
+    if token.is_empty() || token == "your_token_here" {
+        eprintln!("❌ Thiếu DISCORD_TOKEN! Đặt biến môi trường DISCORD_TOKEN trong panel Wispbyte \
+                   hoặc tạo file .env với dòng DISCORD_TOKEN=token_của_bạn");
+        std::process::exit(1);
+    }
 
     println!("{}", "=".repeat(60));
-    println!("🔧 ĐANG KHỞI TẠO TỪ ĐIỂN NỐI TỪ (đọc cache, không chờ mạng)...");
+    println!("🔧 ĐANG NẠP TỪ ĐIỂN NỐI TỪ TỪ FILE {WORDS_FILE}...");
     println!("{}", "=".repeat(60));
 
-    // Đọc cache (nếu hợp lệ) để bot sẵn sàng ngay; tải mạng làm ở nền.
-    let cached = read_cache();
-    let need_refresh = cached.is_none() || !is_cache_fresh();
-    let initial = match cached {
-        Some(words) => {
-            println!("📂 Đã nạp {} từ từ cache.", fmt_num(words.len() as i64));
-            Dict::new(words)
-        }
-        None => {
-            println!("📂 Chưa có cache hợp lệ — sẽ tải từ điển ở chế độ nền.");
-            Dict::default()
+    let words = match load_words_file() {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("❌ {e}");
+            eprintln!("   Hãy đặt file {WORDS_FILE} cạnh file chạy của bot rồi khởi động lại.");
+            std::process::exit(1);
         }
     };
-    let dict = Arc::new(RwLock::new(initial));
-    let refreshing = Arc::new(AtomicBool::new(false));
-
-    if need_refresh {
-        refreshing.store(true, Ordering::SeqCst);
-        let (d, c, f) = (dict.clone(), http.clone(), refreshing.clone());
-        tokio::spawn(async move {
-            println!("🔄 [Nền] Bắt đầu tải từ điển đầy đủ...");
-            match refresh_dictionary(&d, &c).await {
-                Ok(n) => println!("🎉 [Nền] Từ điển sẵn sàng: {} từ!", fmt_num(n as i64)),
-                Err(e) => eprintln!("⚠️  [Nền] Lỗi khi tải từ điển: {e}"),
-            }
-            f.store(false, Ordering::SeqCst);
-        });
-    }
+    println!("🎉 Từ điển sẵn sàng: {} từ.", fmt_num(words.len() as i64));
+    let dict = Arc::new(RwLock::new(Dict::new(words)));
 
     let handler = Handler {
         dict,
         games: AsyncMutex::new(HashMap::new()),
-        http,
-        refreshing,
     };
 
     let intents = GatewayIntents::GUILDS
         | GatewayIntents::GUILD_MESSAGES
         | GatewayIntents::MESSAGE_CONTENT;
 
-    let mut client = Client::builder(&token, intents)
-        .event_handler(handler)
-        .await
-        .expect("không tạo được Discord client");
+    let mut client = match Client::builder(&token, intents).event_handler(handler).await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("❌ Không tạo được Discord client (token sai?): {e}");
+            std::process::exit(1);
+        }
+    };
 
     if let Err(e) = client.start().await {
         eprintln!("❌ Lỗi client: {e}");
+        // Thoát với mã lỗi để panel (Pterodactyl) tự khởi động lại bot.
+        std::process::exit(1);
     }
 }
